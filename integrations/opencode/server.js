@@ -92,7 +92,8 @@ export default {
                     for (const id of pending.get(sessionID) ?? [])
                         owners.delete(id);
                     pending.delete(sessionID);
-                    const kind = type === "session.execution.succeeded" ? "Turn finished"
+                    const kind = type === "session.execution.started" ? "Turn started"
+                        : type === "session.execution.succeeded" ? "Turn finished"
                         : type === "session.execution.failed" ? "Run failed"
                         : type === "session.execution.interrupted" ? "Interrupted"
                         : "Session closed";

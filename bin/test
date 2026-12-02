@@ -354,7 +354,19 @@ watchDesktopApps=false
 CONF
 mkdir -p "$XDG_STATE_HOME/omarchy/notifications"
 printf '[]' > "$XDG_STATE_HOME/omarchy/notifications/live.json"
-QT_QPA_PLATFORM=offscreen "$app" daemon >/dev/null 2>&1 &
+# Keep the daemon away from host inhibitors and compositor/D-Bus state, so a
+# session owned by the developer's desktop (e.g. T3 Code) cannot leak into the
+# isolated activity store.
+mkdir -p "$stage/isolated-bin"
+cat > "$stage/isolated-bin/systemd-inhibit" <<'SH'
+#!/bin/sh
+# Pretend no inhibitor locks exist; the real list belongs to the host session.
+exit 0
+SH
+chmod +x "$stage/isolated-bin/systemd-inhibit"
+env -u HYPRLAND_INSTANCE_SIGNATURE -u DBUS_SESSION_BUS_ADDRESS \
+    PATH="$stage/isolated-bin:$PATH" \
+    QT_QPA_PLATFORM=offscreen "$app" daemon >/dev/null 2>&1 &
 daemon_pid=$!
 overlay_pid=0
 trap '"$app" stop >/dev/null 2>&1 || true; kill "$daemon_pid" ${overlay_pid:-0} 2>/dev/null || true; rm -rf -- "$stage"' EXIT
@@ -568,24 +580,21 @@ PATH="$stage/slow-bin:$agent_path" PET_TEST_FIXTURE="$stage/example.codex-pet" \
     "$app" screenshot-generation "$stage/generation-shots" >/dev/null
 [[ -s "$stage/generation-shots/generation-progress.png" && -s "$stage/generation-shots/generation-complete.png" ]]
 
-# Leave the activity store empty for the OpenCode plugin check.
+# Leave the activity store empty for the OpenCode plugin check. Dismiss every
+# session by id instead of guessing job ids from the current directory name:
+# job sessions are keyed by basename($PWD), so a hard-coded project name breaks
+# when bin/test is run from a worktree, a differently named checkout, or /tmp.
 cat > "$XDG_CONFIG_HOME/omarchy-pet-studio/omarchy-pet-studio.conf" <<'CONF'
 [notifications]
 watchDesktopApps=false
 CONF
-"$app" dismiss manual:flagged
-"$app" dismiss manual:demo
-"$app" dismiss manual:unknown-job
-"$app" dismiss gui:t3-code
-"$app" dismiss system:battery
-"$app" clear-read
-for attempt in {1..20}; do
-    [[ "$("$app" activity | jq '[.sessions[] | select(.state == "review" or .state == "waiting" or .state == "ready" or .state == "unknown")] | length')" == 0 ]] && break
-    sleep 0.1
-done
+while IFS= read -r id; do
+    if [[ -n "$id" ]]; then
+        "$app" dismiss "$id" >/dev/null
+    fi
+done < <("$app" activity | jq -r '.sessions[].id')
+assert_query '.sessions | length == 0'
 
-"$app" dismiss "job:omarchy-pet-studio:$$"
-"$app" dismiss "job:demo:$$"
 node --input-type=module - "$root/integrations/opencode/server.js" <<'JS'
 import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
