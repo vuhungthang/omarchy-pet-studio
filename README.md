@@ -2,7 +2,7 @@
 
 # Omarchy Pet Studio
 
-A Qt Quick app for importing, making, and showing animated desktop pets on Omarchy. The pet lives on a Hyprland layer above other windows and stays up after you close the studio. Click the pet to wave, or drag it around the screen to move it. Imported sheets with look directions react to the pointer while it hovers over the pet.
+A Qt Quick app for importing, making, and showing animated desktop pets on Omarchy. The pet lives on a Hyprland layer above other windows and stays up after you close the studio. Click or tap the pet to wave, or drag it with a mouse or one finger to move it. Imported sheets with look directions react to the pointer while it hovers over the pet.
 
 [![Sprout, the green frog desktop pet, beside the Pet Studio activity tray](preview.png)](https://plugins.omarchy.org/plugin.html?id=io.github.vuhungthang.pet-studio)
 

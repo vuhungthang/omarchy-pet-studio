@@ -20,6 +20,7 @@
 #include <QRadialGradient>
 #include <QStyleHints>
 #include <QMouseEvent>
+#include <QTouchEvent>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -252,6 +253,10 @@ public:
 
     void mousePressEvent(QMouseEvent *event) override
     {
+        if (touchId >= 0) {
+            event->ignore();
+            return;
+        }
         if (event->button() == Qt::LeftButton) {
             if (showBadge && badgeHitRect().contains(event->position())) {
                 emit trayRequested();
@@ -266,20 +271,13 @@ public:
 
     void mouseMoveEvent(QMouseEvent *event) override
     {
-        if (!(event->buttons() & Qt::LeftButton))
-            return;
-        const QPointF delta = event->position() - pressPosition;
-        if (!dragging && delta.manhattanLength() < QGuiApplication::styleHints()->startDragDistance())
-            return;
-        if (!dragging)
-            stateBeforeDrag = oneShot ? restingAnimation : state;
-        dragging = true;
-        emit dragMoved(pressPosition, event->position());
+        if (keepMouseGrab() && (event->buttons() & Qt::LeftButton) && updateDrag(event->position()))
+            emit dragMoved(pressPosition, event->position());
     }
 
     void mouseReleaseEvent(QMouseEvent *event) override
     {
-        if (event->button() != Qt::LeftButton)
+        if (event->button() != Qt::LeftButton || !keepMouseGrab())
             return;
         const bool wasDragging = dragging;
         mouseUngrabEvent();
@@ -289,12 +287,52 @@ public:
 
     void mouseUngrabEvent() override
     {
+        if (!keepMouseGrab())
+            return;
         setKeepMouseGrab(false);
-        if (dragging) {
-            dragging = false;
-            setAnimation(stateBeforeDrag);
-            emit dragFinished();
+        finishDrag();
+    }
+
+    void touchEvent(QTouchEvent *event) override
+    {
+        if (keepMouseGrab())
+            return;
+        if (event->type() == QEvent::TouchCancel) {
+            touchUngrabEvent();
+            return;
         }
+        if (event->type() == QEvent::TouchBegin) {
+            const auto &point = event->points().first();
+            if (showBadge && badgeHitRect().contains(point.position())) {
+                emit trayRequested();
+                return;
+            }
+            touchId = point.id();
+            pressPosition = point.position();
+            setKeepTouchGrab(true);
+        }
+        const auto *point = event->pointById(touchId);
+        if (!point)
+            return;
+        if (point->state() == QEventPoint::Released) {
+            const bool wasDragging = dragging;
+            touchUngrabEvent();
+            if (!wasDragging)
+                wave();
+        } else if (point->state() == QEventPoint::Updated) {
+            const bool firstMove = !dragging;
+            if (updateDrag(point->position()))
+                emit touchDragged(pressPosition, *point, firstMove);
+        }
+    }
+
+    void touchUngrabEvent() override
+    {
+        if (touchId < 0)
+            return;
+        touchId = -1;
+        setKeepTouchGrab(false);
+        finishDrag();
     }
 
     void paint(QPainter *painter) override
@@ -413,9 +451,30 @@ signals:
     void hoverChanged(bool hovered);
     void listeningChanged();
     void dragMoved(QPointF grabOffset, QPointF pointerPosition);
+    void touchDragged(QPointF grabOffset, const QEventPoint &point, bool firstMove);
     void dragFinished();
 
 private:
+    bool updateDrag(QPointF position)
+    {
+        if (!dragging) {
+            if ((position - pressPosition).manhattanLength() < QGuiApplication::styleHints()->startDragDistance())
+                return false;
+            stateBeforeDrag = oneShot ? restingAnimation : state;
+            dragging = true;
+        }
+        return true;
+    }
+
+    void finishDrag()
+    {
+        if (dragging) {
+            dragging = false;
+            setAnimation(stateBeforeDrag);
+            emit dragFinished();
+        }
+    }
+
     QRectF badgeHitRect() const
     {
         return badgeRect.isEmpty() ? QRectF() : badgeRect.adjusted(-5, -5, 5, 5);
@@ -433,6 +492,7 @@ private:
     bool oneShot = false;
     bool still = false;
     bool dragging = false;
+    int touchId = -1;
     QPointF pressPosition;
     QString stateBeforeDrag;
     int countBadge = 0;
@@ -2393,6 +2453,7 @@ static int overlay(QGuiApplication &app, const QString &path)
 
     Sprite sprite(window.contentItem());
     sprite.setAcceptHoverEvents(true);
+    sprite.setAcceptTouchEvents(true);
     sprite.setAcceptedMouseButtons(Qt::LeftButton | Qt::RightButton);
     sprite.setBundle(path);
 
@@ -2427,10 +2488,13 @@ static int overlay(QGuiApplication &app, const QString &path)
     const auto movePet = [&](QPoint point) {
         const auto limit = travel();
         topLeft = {qBound(0, point.x(), limit.x()), qBound(0, point.y(), limit.y())};
-        if (layer)
+        if (layer) {
             layer->setMargins({topLeft.x(), topLeft.y(), 0, 0});
-        else
+            // Wayland applies the new margins on a surface commit.
+            window.update();
+        } else {
             window.setPosition(screenArea().topLeft() + topLeft);
+        }
     };
     const auto updateTrayGeometry = [&] {
         const auto toast = tray.preferredToastSize();
@@ -2555,7 +2619,7 @@ static int overlay(QGuiApplication &app, const QString &path)
     dodgeTimer.setSingleShot(true);
     dodgeTimer.setInterval(600);
     QObject::connect(&dodgeTimer, &QTimer::timeout, &window, [&] {
-        if (!pointerHovered || hoverBehavior != "dodge")
+        if (!pointerHovered || hoverBehavior != "dodge" || sprite.keepTouchGrab())
             return;
         const auto limit = travel();
         movePet({topLeft.x() > limit.x() / 2 ? 24 : qMax(0, limit.x() - 24), topLeft.y()});
@@ -2611,12 +2675,9 @@ static int overlay(QGuiApplication &app, const QString &path)
     if (layer)
         layer->setAnchors({LayerWindow::AnchorTop, LayerWindow::AnchorLeft});
     QObject::connect(&window, &QWindow::screenChanged, &window, applyPreferences);
-    QObject::connect(&sprite, &Sprite::dragMoved, &window, [&](QPointF grabOffset, QPointF pointerPosition) {
-        const auto origin = screenArea().topLeft();
-        const auto pointer = layer ? desktopPointer(origin + topLeft + pointerPosition)
-                                   : QPointF(QCursor::pos());
+    const auto moveDraggedPet = [&](QPointF target) {
         const int oldX = topLeft.x();
-        movePet((pointer - origin - grabOffset).toPoint());
+        movePet(target.toPoint());
         const int dx = topLeft.x() - oldX;
         if (dx != 0) {
             const QString motion = dx < 0 ? QStringLiteral("running-left") : QStringLiteral("running-right");
@@ -2624,6 +2685,22 @@ static int overlay(QGuiApplication &app, const QString &path)
                 sprite.setAnimation(motion);
         }
         updateTrayGeometry();
+    };
+    QObject::connect(&sprite, &Sprite::dragMoved, &window, [&](QPointF grabOffset, QPointF pointerPosition) {
+        const auto origin = screenArea().topLeft();
+        const auto pointer = layer ? desktopPointer(origin + topLeft + pointerPosition)
+                                   : QPointF(QCursor::pos());
+        moveDraggedPet(pointer - origin - grabOffset);
+    });
+    QPoint touchOrigin;
+    QObject::connect(&sprite, &Sprite::touchDragged, &window,
+                     [&](QPointF grabOffset, const QEventPoint &point, bool firstMove) {
+        // Hyprland reports layer-surface touch motion relative to the surface at touch-down.
+        if (firstMove)
+            touchOrigin = topLeft;
+        const QPointF pointer = layer ? touchOrigin + point.position()
+                                      : point.globalPosition() - screenArea().topLeft();
+        moveDraggedPet(pointer - grabOffset);
     });
     QObject::connect(&sprite, &Sprite::dragFinished, &window, [&] {
         const auto limit = travel();
